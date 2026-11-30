@@ -1,0 +1,1 @@
+// DELETED - 3D WebGL component removed to eliminate lag
