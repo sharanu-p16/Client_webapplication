@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { siteConfig } from "../data/siteConfig";
+import { supabase } from "../lib/supabase";
 import Magnetic from "./ui/Magnetic";
 import FillButton from "./ui/FillButton";
 import {
@@ -11,7 +12,40 @@ import {
   CheckCircle2,
   AlertCircle,
   RotateCcw,
+  Loader2,
 } from "lucide-react";
+
+const NAME_REGEX = /^[A-Za-z\s.'-]{2,60}$/;
+const INDIAN_MOBILE_REGEX = /^[6-9]\d{9}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+/**
+ * Returns today's date in the user's local timezone formatted as YYYY-MM-DD.
+ */
+function getTodayLocalDate() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Generates a UUID v4 identifier for client-side Supabase inserts without requiring SELECT permission.
+ */
+function generateBookingId() {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
 
 export default function BookingSection({ activeShootType, onShootTypeChange }) {
   const { booking, studio } = siteConfig;
@@ -28,9 +62,13 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
     notes: "",
   });
 
+  const [fieldErrors, setFieldErrors] = useState({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
+  const [bookingRef, setBookingRef] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
+
+  const today = getTodayLocalDate();
 
   const handleShootTypeSelect = (id) => {
     setLocalShootType(id);
@@ -41,70 +79,117 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
-    setFormData((prev) => ({ ...prev, [name]: value }));
+
+    let nextValue = value;
+    if (name === "phone") {
+      nextValue = value.replace(/\D/g, "").slice(0, 10);
+    } else if (name === "location") {
+      nextValue = value.slice(0, 100);
+    } else if (name === "notes") {
+      nextValue = value.slice(0, 500);
+    }
+
+    setFormData((prev) => ({ ...prev, [name]: nextValue }));
+
+    if (fieldErrors[name]) {
+      setFieldErrors((prev) => {
+        const next = { ...prev };
+        delete next[name];
+        return next;
+      });
+    }
     if (errorMessage) setErrorMessage("");
   };
 
   const validateForm = () => {
-    if (!formData.name.trim()) {
-      setErrorMessage("Please enter your name.");
-      return false;
+    const errors = {};
+    const trimmedName = formData.name.trim();
+    const phoneDigits = formData.phone.replace(/\D/g, "");
+    const trimmedEmail = formData.email.trim();
+    const trimmedDate = formData.date.trim();
+    const currentToday = getTodayLocalDate();
+
+    if (!trimmedName) {
+      errors.name = "Please enter your full name.";
+    } else if (!NAME_REGEX.test(trimmedName)) {
+      errors.name =
+        "Use 2–60 letters with spaces, dots, apostrophes, or hyphens only.";
     }
-    if (!formData.email.trim() && !formData.phone.trim()) {
-      setErrorMessage("Please provide a phone number or email.");
-      return false;
+
+    if (!INDIAN_MOBILE_REGEX.test(phoneDigits)) {
+      errors.phone =
+        "Enter a valid 10-digit Indian mobile number (starting with 6–9).";
     }
-    return true;
+
+    if (trimmedEmail && !EMAIL_REGEX.test(trimmedEmail)) {
+      errors.email = "Enter a valid email address (e.g. name@example.com).";
+    }
+
+    if (trimmedDate && trimmedDate < currentToday) {
+      errors.date = "Event date cannot be in the past.";
+    }
+
+    setFieldErrors(errors);
+    return Object.keys(errors).length === 0;
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!validateForm()) return;
+
+    if (!supabase) {
+      setErrorMessage(
+        "Database booking is temporarily unavailable. Please retry or send your details via WhatsApp below."
+      );
+      return;
+    }
 
     setIsSubmitting(true);
     setErrorMessage("");
 
-    const currentShootTypeObj = booking.shootTypes.find((s) => s.id === shootType);
-    const shootLabel = currentShootTypeObj ? currentShootTypeObj.label : shootType;
+    const bookingId = generateBookingId();
+    const referenceCode = `AF-${bookingId.slice(0, 8).toUpperCase()}`;
 
-    const accessKey = booking.web3formsAccessKey?.trim();
+    try {
+      const client_name = formData.name.trim();
+      const phone = `+91 ${formData.phone.replace(/\D/g, "").slice(0, 10)}`;
+      const email = formData.email.trim() || null;
+      const eventDate = formData.date.trim() || null;
+      const location = formData.location.trim() || null;
+      const notes = formData.notes.trim() || null;
 
-    if (accessKey) {
-      try {
-        const payload = {
-          access_key: accessKey,
-          subject: `New Inquiry: ${shootLabel} — ${formData.name}`,
-          from_name: formData.name,
-          email: formData.email,
-          phone: formData.phone,
-          shoot_type: shootLabel,
-          event_date: formData.date || "Flexible",
-          location: formData.location || "Hubballi–Dharwad, Karnataka",
-          notes: formData.notes,
-        };
+      // Public anon visitors have INSERT-only RLS access on bookings, so do not chain .select()
+      const { error } = await supabase.from("bookings").insert([
+        {
+          id: bookingId,
+          client_name,
+          phone,
+          email,
+          shoot_type: shootType,
+          event_date: eventDate,
+          location,
+          notes,
+        },
+      ]);
 
-        const res = await fetch("https://api.web3forms.com/submit", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify(payload),
-        });
-
-        const data = await res.json();
-        if (data.success) {
-          setIsSuccess(true);
-        } else {
-          setErrorMessage(data.message || "Submission failed. Try WhatsApp below.");
-        }
-      } catch {
-        setErrorMessage("Network issue. You can send details directly via WhatsApp.");
-      } finally {
-        setIsSubmitting(false);
+      if (error) {
+        console.error("Supabase booking insert error:", error);
+        setErrorMessage(
+          "We could not save your inquiry right now. Please try again or use the WhatsApp button below."
+        );
+        return;
       }
-    } else {
-      setTimeout(() => {
-        setIsSubmitting(false);
-        setIsSuccess(true);
-      }, 600);
+
+      setBookingRef(referenceCode);
+      setIsSuccess(true);
+    } catch (err) {
+      console.error("Unexpected booking submission error:", err);
+      setErrorMessage(
+        "Network error while saving your inquiry. Please retry or send your details via WhatsApp below."
+      );
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -112,15 +197,24 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
     const currentShootTypeObj = booking.shootTypes.find((s) => s.id === shootType);
     const shootLabel = currentShootTypeObj ? currentShootTypeObj.label : shootType;
 
+    const trimmedName = formData.name.trim();
+    const trimmedDate = formData.date.trim();
+    const trimmedLocation = formData.location.trim();
+    const phoneDigits = formData.phone.replace(/\D/g, "").slice(0, 10);
+    const formattedPhone = phoneDigits ? `+91 ${phoneDigits}` : null;
+    const trimmedEmail = formData.email.trim();
+    const trimmedNotes = formData.notes.trim();
+
     const textLines = [
       `Hello ${studio.name}!`,
       `I would like to inquire about a *${shootLabel}* shoot.`,
-      formData.name ? `*Name:* ${formData.name}` : null,
-      formData.date ? `*Date:* ${formData.date}` : null,
-      formData.location ? `*Location:* ${formData.location}` : null,
-      formData.phone ? `*Phone:* ${formData.phone}` : null,
-      formData.email ? `*Email:* ${formData.email}` : null,
-      formData.notes ? `*Notes:* ${formData.notes}` : null,
+      bookingRef ? `*Reference:* ${bookingRef}` : null,
+      trimmedName ? `*Name:* ${trimmedName}` : null,
+      trimmedDate ? `*Date:* ${trimmedDate}` : null,
+      trimmedLocation ? `*Location:* ${trimmedLocation}` : null,
+      formattedPhone ? `*Phone:* ${formattedPhone}` : null,
+      trimmedEmail ? `*Email:* ${trimmedEmail}` : null,
+      trimmedNotes ? `*Notes:* ${trimmedNotes}` : null,
     ].filter(Boolean);
 
     const message = encodeURIComponent(textLines.join("\n"));
@@ -130,6 +224,9 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
 
   const handleReset = () => {
     setIsSuccess(false);
+    setBookingRef("");
+    setFieldErrors({});
+    setErrorMessage("");
     setFormData({
       name: "",
       phone: "",
@@ -140,8 +237,15 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
     });
   };
 
-  const inputClassName =
-    "w-full min-h-[44px] bg-[#faf8f1] border border-[#b4b1a3] rounded-md px-3.5 py-3 text-base md:text-sm text-[#3d3826] placeholder:text-[#85837d] focus:outline-none focus:ring-2 focus:ring-[#1b7ede] transition-shadow";
+  const baseInputClass =
+    "w-full min-h-[44px] bg-[#faf8f1] border rounded-md px-3.5 py-3 text-base md:text-sm text-[#3d3826] placeholder:text-[#85837d] focus:outline-none focus:ring-2 transition-shadow";
+
+  const getFieldClassName = (fieldName) =>
+    `${baseInputClass} ${
+      fieldErrors[fieldName]
+        ? "border-[#cb6441] focus:ring-[#cb6441]"
+        : "border-[#b4b1a3] focus:ring-[#1b7ede]"
+    }`;
 
   return (
     <section
@@ -178,11 +282,22 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
                   <CheckCircle2 className="w-6 h-6" />
                 </div>
 
+                {bookingRef && (
+                  <div className="mb-3 inline-flex items-center gap-2 rounded-md border border-[#d9d8d0] bg-[#ede8d9] px-3 py-1.5 font-mono text-xs text-[#3d3826]">
+                    <span className="text-[#85837d] uppercase tracking-[0.12em]">
+                      Ref
+                    </span>
+                    <span className="font-semibold text-[#cb6441]">
+                      {bookingRef}
+                    </span>
+                  </div>
+                )}
+
                 <h3 className="font-display font-semibold text-2xl sm:text-3xl text-[#3d3826] mb-3">
-                  Thank you, {formData.name || "friend"}
+                  Thank you, {formData.name.trim() || "friend"}
                 </h3>
                 <p className="font-serif text-sm sm:text-base text-[#525044] max-w-[52ch] mb-7 leading-[1.65]">
-                  Inquiry received. We review every shoot personally and respond within 24 hours.
+                  Your inquiry has been saved to Arun Films&apos; studio database. We review every shoot personally and respond within 24 hours—or send the same details on WhatsApp below for an instant reply.
                 </p>
 
                 <div className="flex flex-col sm:flex-row gap-3 w-full sm:w-auto">
@@ -200,12 +315,12 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
                     className="group inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-md bg-[#e7e4dd] text-[#3d3826] border border-[#d9d8d0] hover:bg-[#dfdacf] hover:border-[#b4b1a3] hover:-translate-y-[1px] active:scale-[0.98] font-sans font-medium text-sm transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1b7ede] focus-visible:ring-offset-2 focus-visible:ring-offset-[#faf8f1]"
                   >
                     <RotateCcw className="w-3.5 h-3.5 transition-transform duration-200 group-hover:-rotate-45" />
-                    <span>New Inquiry</span>
+                    <span>Submit another inquiry</span>
                   </button>
                 </div>
               </div>
             ) : (
-              <form onSubmit={handleSubmit} className="space-y-6">
+              <form onSubmit={handleSubmit} noValidate className="space-y-6">
                 {/* Shoot Type Selector */}
                 <div>
                   <label className="text-xs font-mono text-[#85837d] block mb-3">
@@ -235,88 +350,154 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
                 {/* Form Fields */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 pt-2">
                   <div>
-                    <label className="text-xs font-mono text-[#85837d] block mb-2">
-                      Name *
+                    <label
+                      htmlFor="booking-name"
+                      className="text-xs font-mono text-[#85837d] block mb-2"
+                    >
+                      Full Name *
                     </label>
                     <input
+                      id="booking-name"
                       type="text"
                       name="name"
-                      required
                       value={formData.name}
                       onChange={handleInputChange}
                       placeholder="e.g. Aarav Kulkarni"
-                      className={inputClassName}
+                      aria-invalid={Boolean(fieldErrors.name)}
+                      className={getFieldClassName("name")}
                     />
+                    {fieldErrors.name && (
+                      <p role="alert" className="mt-1.5 text-xs text-[#b5472a] font-sans">
+                        {fieldErrors.name}
+                      </p>
+                    )}
                   </div>
 
                   <div>
-                    <label className="text-xs font-mono text-[#85837d] block mb-2">
-                      Phone *
+                    <label
+                      htmlFor="booking-phone"
+                      className="text-xs font-mono text-[#85837d] block mb-2"
+                    >
+                      Phone / WhatsApp *
                     </label>
-                    <input
-                      type="tel"
-                      name="phone"
-                      required
-                      value={formData.phone}
-                      onChange={handleInputChange}
-                      placeholder="+91 6360329031"
-                      className={inputClassName}
-                    />
+                    <div
+                      className={`flex items-stretch w-full min-h-[44px] bg-[#faf8f1] border rounded-md overflow-hidden transition-shadow focus-within:ring-2 ${
+                        fieldErrors.phone
+                          ? "border-[#cb6441] focus-within:ring-[#cb6441]"
+                          : "border-[#b4b1a3] focus-within:ring-[#1b7ede]"
+                      }`}
+                    >
+                      <span className="inline-flex items-center px-3 bg-[#ede8d9] border-r border-[#d9d8d0] font-mono text-xs font-medium text-[#3d3826] select-none shrink-0">
+                        +91
+                      </span>
+                      <input
+                        id="booking-phone"
+                        type="tel"
+                        name="phone"
+                        inputMode="numeric"
+                        maxLength={10}
+                        value={formData.phone}
+                        onChange={handleInputChange}
+                        placeholder="9876543210"
+                        aria-invalid={Boolean(fieldErrors.phone)}
+                        className="w-full min-h-[44px] bg-transparent px-3.5 py-3 text-base md:text-sm text-[#3d3826] placeholder:text-[#85837d] focus:outline-none"
+                      />
+                    </div>
+                    {fieldErrors.phone && (
+                      <p role="alert" className="mt-1.5 text-xs text-[#b5472a] font-sans">
+                        {fieldErrors.phone}
+                      </p>
+                    )}
                   </div>
 
                   <div>
-                    <label className="text-xs font-mono text-[#85837d] block mb-2">
-                      Email *
+                    <label
+                      htmlFor="booking-email"
+                      className="text-xs font-mono text-[#85837d] block mb-2"
+                    >
+                      Email
                     </label>
                     <input
+                      id="booking-email"
                       type="email"
                       name="email"
-                      required
                       value={formData.email}
                       onChange={handleInputChange}
                       placeholder="oneclickproduction13@gmail.com"
-                      className={inputClassName}
+                      aria-invalid={Boolean(fieldErrors.email)}
+                      className={getFieldClassName("email")}
                     />
+                    {fieldErrors.email && (
+                      <p role="alert" className="mt-1.5 text-xs text-[#b5472a] font-sans">
+                        {fieldErrors.email}
+                      </p>
+                    )}
                   </div>
 
                   <div>
-                    <label className="text-xs font-mono text-[#85837d] block mb-2">
+                    <label
+                      htmlFor="booking-date"
+                      className="text-xs font-mono text-[#85837d] block mb-2"
+                    >
                       Event Date
                     </label>
                     <input
+                      id="booking-date"
                       type="date"
                       name="date"
+                      min={today}
                       value={formData.date}
                       onChange={handleInputChange}
-                      className={inputClassName}
+                      aria-invalid={Boolean(fieldErrors.date)}
+                      className={getFieldClassName("date")}
                     />
+                    {fieldErrors.date && (
+                      <p role="alert" className="mt-1.5 text-xs text-[#b5472a] font-sans">
+                        {fieldErrors.date}
+                      </p>
+                    )}
                   </div>
 
                   <div className="sm:col-span-2">
-                    <label className="text-xs font-mono text-[#85837d] block mb-2">
+                    <label
+                      htmlFor="booking-location"
+                      className="text-xs font-mono text-[#85837d] block mb-2"
+                    >
                       Location
                     </label>
                     <input
+                      id="booking-location"
                       type="text"
                       name="location"
+                      maxLength={100}
                       value={formData.location}
                       onChange={handleInputChange}
                       placeholder="e.g. Hubballi–Dharwad, Karnataka"
-                      className={inputClassName}
+                      className={getFieldClassName("location")}
                     />
                   </div>
 
                   <div className="sm:col-span-2">
-                    <label className="text-xs font-mono text-[#85837d] block mb-2">
-                      Message
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <label
+                        htmlFor="booking-notes"
+                        className="text-xs font-mono text-[#85837d]"
+                      >
+                        Message
+                      </label>
+                      <span className="text-[11px] font-mono text-[#85837d] tabular-nums">
+                        {formData.notes.length} / 500
+                      </span>
+                    </div>
                     <textarea
+                      id="booking-notes"
                       rows={3}
                       name="notes"
+                      maxLength={500}
                       value={formData.notes}
                       onChange={handleInputChange}
                       placeholder="Tell us about your event, dates, and vision..."
-                      className={`${inputClassName} resize-none`}
+                      className={`${getFieldClassName("notes")} resize-none`}
                     />
                   </div>
                 </div>
@@ -338,7 +519,10 @@ export default function BookingSection({ activeShootType, onShootTypeChange }) {
                       className="w-full sm:w-auto min-h-[48px] px-6 py-3"
                     >
                       {isSubmitting ? (
-                        <span>Sending...</span>
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Saving inquiry...</span>
+                        </>
                       ) : (
                         <>
                           <Send className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-1" />

@@ -149,7 +149,16 @@ export default function Footer({ onBookClick }) {
 
           <div className="border-t border-[#faf8f1]/15 pt-2.5 mt-2 sm:pt-4 sm:mt-3 flex flex-wrap justify-between items-center gap-x-4 gap-y-1 text-[10px] sm:text-xs font-mono text-[#faf8f1]/50">
             <p>&copy; {CURRENT_YEAR} Arun Films &middot; Hubballi–Dharwad, Karnataka</p>
-            <p>Film &amp; Photography</p>
+            <div className="flex items-center gap-x-3">
+              <span>Film &amp; Photography</span>
+              <span aria-hidden="true" className="text-[#faf8f1]/25">&middot;</span>
+              <a
+                href="/admin"
+                className="pointer-events-auto text-[#faf8f1]/45 hover:text-[#cb6441] transition-colors rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1b7ede] focus-visible:ring-offset-2 focus-visible:ring-offset-[#26231c]"
+              >
+                Studio Admin
+              </a>
+            </div>
           </div>
         </div>
       </div>

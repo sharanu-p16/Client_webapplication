@@ -12,12 +12,13 @@ import BookingSection from "./components/BookingSection";
 import ReelWaveModal from "./components/ReelWaveModal";
 import LightboxModal from "./components/LightboxModal";
 import Footer from "./components/Footer";
+import AdminDashboard from "./components/AdminDashboard";
 import { siteConfig } from "./data/siteConfig";
 import { heroLocalGallery, portfolioItems } from "./data/portfolio";
 import { scrollToSection } from "./utils/scrollToSection";
 import { ArrowRight } from "lucide-react";
 
-export default function App() {
+function StudioSite() {
   const [activeReel, setActiveReel] = useState(null);
   const [activeShootType, setActiveShootType] = useState("wedding");
   const [heroLightboxOpen, setHeroLightboxOpen] = useState(false);
@@ -297,4 +298,16 @@ export default function App() {
       />
     </div>
   );
+}
+
+export default function App() {
+  const isAdminRoute =
+    typeof window !== "undefined" &&
+    window.location.pathname.replace(/\/+$/, "") === "/admin";
+
+  if (isAdminRoute) {
+    return <AdminDashboard />;
+  }
+
+  return <StudioSite />;
 }
